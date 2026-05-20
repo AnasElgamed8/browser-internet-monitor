@@ -2,66 +2,122 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NetPulse — Traffic Monitor</title>
+  <meta name="viewport" content="width=400">
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
-  <!-- ── Header ──────────────────────────────────────────────────────────── -->
-  <header class="header">
-    <img src="icons/icon-48.svg" alt="" class="header-icon" width="24" height="24">
-    <h1 class="header-title">NetPulse</h1>
-    <button id="resetAllBtn" class="btn btn-icon" title="Reset all data" aria-label="Reset all data">
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-        <path d="M2 2v5h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-        <path d="M3.05 10A6 6 0 1 0 4 4L2 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-      </svg>
-    </button>
-  </header>
+  <div class="container">
+    <!-- Header -->
+    <div class="header">
+      <div class="header-left">
+        <span class="header-icon">📡</span>
+        <h1>NetPulse</h1>
+      </div>
+      <div class="header-actions">
+        <button class="icon-btn" id="resetBtn" title="Reset Stats">↺</button>
+        <button class="icon-btn" id="settingsBtn" title="Settings">⚙</button>
+      </div>
+    </div>
 
-  <!-- ── Summary Cards ──────────────────────────────────────────────────── -->
-  <section class="summary" id="summary">
-    <div class="summary-card">
-      <span class="summary-value" id="totalReceived">—</span>
-      <span class="summary-label">Downloaded</span>
+    <!-- Data Plan Progress -->
+    <div class="data-plan-card" id="dataPlanCard">
+      <div class="data-plan-row">
+        <span class="data-plan-label">Data Plan</span>
+        <span class="data-plan-usage" id="usageText">— / 50 GB</span>
+      </div>
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="progressBar" style="width: 0%"></div>
+      </div>
+      <div class="data-plan-footer">
+        <span id="remainingText">Set your data cap in settings</span>
+        <span id="daysLeftText"></span>
+      </div>
     </div>
-    <div class="summary-card">
-      <span class="summary-value" id="totalSent">—</span>
-      <span class="summary-label">Uploaded</span>
-    </div>
-    <div class="summary-card">
-      <span class="summary-value" id="totalRequests">—</span>
-      <span class="summary-label">Requests</span>
-    </div>
-    <div class="summary-card">
-      <span class="summary-value" id="domainCount">—</span>
-      <span class="summary-label">Domains</span>
-    </div>
-  </section>
 
-  <!-- ── Sort Controls ──────────────────────────────────────────────────── -->
-  <section class="controls">
-    <label class="sort-label" for="sortSelect">Sort by</label>
-    <select id="sortSelect" class="sort-select">
-      <option value="bytes" selected>Data transferred</option>
-      <option value="requests">Request count</option>
-      <option value="time">Time spent</option>
-      <option value="recent">Most recent</option>
-    </select>
-  </section>
-
-  <!-- ── Domain List ─────────────────────────────────────────────────────── -->
-  <main class="domain-list" id="domainList">
-    <div class="empty-state" id="emptyState">
-      <p>No traffic data yet.</p>
-      <p class="empty-hint">Browse some sites, then come back.</p>
+    <!-- Time Filter Tabs -->
+    <div class="time-filter-tabs">
+      <button class="tab active" data-period="today">Today</button>
+      <button class="tab" data-period="week">Week</button>
+      <button class="tab" data-period="month">Month</button>
+      <button class="tab" data-period="all">All</button>
     </div>
-  </main>
 
-  <!-- ── Footer ──────────────────────────────────────────────────────────── -->
-  <footer class="footer">
-    <span class="footer-text">NetPulse v1.0</span>
-  </footer>
+    <!-- Stats Grid -->
+    <div class="stats-grid">
+      <div class="stat-card">
+        <span class="stat-value" id="totalBytes">0 B</span>
+        <span class="stat-label">Download</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-value" id="totalUpload">0 B</span>
+        <span class="stat-label">Upload</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-value" id="domainCount">0</span>
+        <span class="stat-label">Domains</span>
+      </div>
+      <div class="stat-card">
+        <span class="stat-value" id="requestCount">0</span>
+        <span class="stat-label">Requests</span>
+      </div>
+    </div>
+
+    <!-- Local vs Internet Breakdown -->
+    <div class="section-header">Traffic Breakdown</div>
+    <div class="traffic-breakdown">
+      <div class="traffic-type internet">
+        <span class="traffic-badge internet">🌐 Internet</span>
+        <span class="traffic-bytes" id="internetBytes">0 B</span>
+      </div>
+      <div class="traffic-type local">
+        <span class="traffic-badge local">🏠 Local</span>
+        <span class="traffic-bytes" id="localBytes">0 B</span>
+      </div>
+    </div>
+
+    <!-- Sorting Controls -->
+    <div class="section-header">
+      <span>Domains</span>
+      <div class="sort-controls">
+        <button class="sort-btn active" data-sort="bytes" title="Sort by data">⇅ Data</button>
+        <button class="sort-btn" data-sort="requests" title="Sort by requests">⇅ Req</button>
+        <button class="sort-btn" data-sort="recent" title="Sort by recent">⇅ Recent</button>
+      </div>
+    </div>
+
+    <!-- Domain List -->
+    <div class="domain-list" id="domainList">
+      <div class="empty-state">No traffic data yet</div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-overlay" id="settingsModal" style="display:none;">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Settings</h2>
+        <button class="icon-btn" id="closeSettingsBtn">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-group">
+          <label class="setting-label">Monthly Data Cap (GB)</label>
+          <input type="number" id="dataCapInput" min="0" step="1" placeholder="50" class="setting-input">
+          <span class="setting-hint">Set to 0 to disable data plan tracking</span>
+        </div>
+        <div class="setting-group">
+          <label class="setting-label">Show Local Traffic</label>
+          <label class="toggle">
+            <input type="checkbox" id="showLocalToggle" checked>
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-primary" id="saveSettingsBtn">Save</button>
+        <button class="btn-secondary" id="cancelSettingsBtn">Cancel</button>
+      </div>
+    </div>
+  </div>
 
   <script src="popup.js"></script>
 </body>

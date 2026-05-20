@@ -1,444 +1,527 @@
-/**
- * NetPulse — Background Script
- * 
- * Monitors all network traffic using the webRequest API.
- * Tracks per-domain: request count, bytes received, bytes sent, time spent.
- * Persists data to storage.local every 30 seconds and on important events.
- * 
- * Firefox MV3 note: background scripts run in extension context (not service workers).
- * Firefox retains webRequest blocking in MV3 — unlike Chrome.
- */
+// NetPulse v2 — Background Script
+// Traffic monitoring, data plan, alarms, notifications, local/internet classification
 
 'use strict';
 
-// ─── Constants ───────────────────────────────────────────────────────────────
+// ============================================================
+// Constants & Config
+// ============================================================
 
-const STORAGE_KEY = 'trafficData';
-const SAVE_INTERVAL_MS = 30_000;        // 30s periodic save
-const SESSION_TIMEOUT_MS = 30 * 60_000; // 30 min = new session per domain
-const MAX_DOMAIN_ENTRIES = 500;         // cap to prevent unbounded growth
-const PRUNE_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const ALARM_CONFIG = {
+  SAVE_TRAFFIC: { name: 'save-traffic', periodInMinutes: 5 },
+  CHECK_DATA_PLAN: { name: 'check-data-plan', periodInMinutes: 30 },
+  CLEANUP: { name: 'cleanup-old-data', periodInMinutes: 60 },
+  MONTHLY_RESET: { name: 'monthly-reset', periodInMinutes: 60 }
+};
 
-// ─── In-Memory State ─────────────────────────────────────────────────────────
+const LOCAL_DOMAIN_SUFFIXES = [
+  '.localhost', '.local', '.lan', '.home',
+  '.internal', '.intranet', '.home.arpa'
+];
 
-/**
- * trafficData schema:
- * {
- *   [domain: string]: {
- *     requests: number,
- *     bytesReceived: number,
- *     bytesSent: number,
- *     firstSeen: number (epoch ms),
- *     lastSeen: number (epoch ms),
- *     sessions: Array<{ start: number, end: number }>,
- *     byType: { [requestType: string]: number }
- *   }
- * }
- */
-let trafficData = {};
+// ============================================================
+// Local vs Internet Classifier
+// ============================================================
 
-/** Track which tab is active and when it became active (for time-spent). */
-let activeTabId = null;
-let activeTabDomain = null;
-let activeTabSince = null;
+function isPrivateIPv4(ip) {
+  const p = ip.split('.').map(Number);
+  if (p.length !== 4) return false;
+  if (p[0] === 10) return true;
+  if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
+  if (p[0] === 192 && p[1] === 168) return true;
+  if (p[0] === 127) return true;
+  if (p[0] === 169 && p[1] === 254) return true;
+  if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true;
+  return false;
+}
 
-// ─── Domain Extraction ───────────────────────────────────────────────────────
+function isPrivateIPv6(ip) {
+  const h = ip.toLowerCase();
+  if (h === '::1') return true;
+  if (h.startsWith('fc') || h.startsWith('fd')) return true;
+  if (h.startsWith('fe80:')) return true;
+  return false;
+}
 
-/**
- * Extract the registrable domain from a URL.
- * Falls back to hostname for IP addresses and localhost.
- * @param {string} url
- * @returns {string}
- */
-function extractDomain(url) {
-  try {
-    const { hostname } = new URL(url);
-    // Strip 'www.' prefix for cleaner grouping
-    return hostname.replace(/^www\./, '');
-  } catch {
-    return 'unknown';
+function classifyHost(hostname) {
+  if (!hostname) return 'internet';
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return 'local';
+
+  for (const suffix of LOCAL_DOMAIN_SUFFIXES) {
+    if (h.endsWith(suffix)) return 'local';
+  }
+
+  const ipv4Re = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+  if (ipv4Re.test(h)) return isPrivateIPv4(h) ? 'local' : 'internet';
+
+  if (h.includes(':')) return isPrivateIPv6(h) ? 'local' : 'internet';
+
+  return 'internet';
+}
+
+// ============================================================
+// Time Helpers
+// ============================================================
+
+function getTodayKey() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function getWeekKey(date = new Date()) {
+  const d = new Date(date);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() + 3 - ((d.getDay() + 6) % 7));
+  const w1 = new Date(d.getFullYear(), 0, 4);
+  const wn = 1 + Math.round(((d - w1) / 86400000 - 3 + ((w1.getDay() + 6) % 7)) / 7);
+  return `${d.getFullYear()}-W${String(wn).padStart(2, '0')}`;
+}
+
+function getMonthKey(date = new Date()) {
+  return date.toISOString().slice(0, 7);
+}
+
+function getMonthStart() {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+}
+
+function formatBytes(bytes) {
+  if (bytes === 0) return '0 B';
+  const k = 1024;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + units[i];
+}
+
+function daysLeftInMonth() {
+  const now = new Date();
+  const last = new Date(now.getFullYear(), now.getMonth() + 1, 0);
+  return last.getDate() - now.getDate();
+}
+
+// ============================================================
+// In-Memory State
+// ============================================================
+
+let trafficData = {};   // { domain: { totalBytes, uploadBytes, requests, firstSeen, lastSeen, classification, daily, weekly, monthly } }
+let trafficSummary = {
+  internet: { bytes: 0, uploadBytes: 0, requests: 0, domains: new Set() },
+  local: { bytes: 0, uploadBytes: 0, requests: 0, domains: new Set() }
+};
+let dataPlan = null;
+let settings = { monthlyCapGB: 0, showLocal: true };
+let pendingSave = false;
+
+// ============================================================
+// Storage
+// ============================================================
+
+async function loadState() {
+  const stored = await browser.storage.local.get(['trafficData', 'dataPlan', 'settings']);
+  if (stored.trafficData) {
+    trafficData = stored.trafficData;
+    // Rebuild summary from loaded data
+    rebuildSummary();
+  }
+  if (stored.dataPlan) {
+    dataPlan = stored.dataPlan;
+  } else {
+    dataPlan = {
+      enabled: false,
+      monthlyCapGB: 0,
+      currentUsageBytes: 0,
+      uploadBytes: 0,
+      monthStart: getMonthStart(),
+      lastNotified: { at80: false, at100: false }
+    };
+  }
+  if (stored.settings) {
+    settings = { ...settings, ...stored.settings };
   }
 }
 
-// ─── Domain Data Lifecycle ───────────────────────────────────────────────────
+function rebuildSummary() {
+  trafficSummary = {
+    internet: { bytes: 0, uploadBytes: 0, requests: 0, domains: new Set() },
+    local: { bytes: 0, uploadBytes: 0, requests: 0, domains: new Set() }
+  };
+  for (const [domain, d] of Object.entries(trafficData)) {
+    const cls = d.classification || 'internet';
+    trafficSummary[cls].bytes += d.totalBytes;
+    trafficSummary[cls].uploadBytes += d.uploadBytes || 0;
+    trafficSummary[cls].requests += d.requests;
+    trafficSummary[cls].domains.add(domain);
+  }
+}
 
-/**
- * Get or initialize the record for a domain.
- * @param {string} domain
- * @returns {object}
- */
-function getOrCreateDomain(domain) {
+async function saveTrafficData() {
+  await browser.storage.local.set({
+    trafficData,
+    dataPlan,
+    settings
+  });
+  pendingSave = false;
+}
+
+// ============================================================
+// Traffic Recording
+// ============================================================
+
+function recordTraffic(domain, bytes, direction) {
   if (!trafficData[domain]) {
     trafficData[domain] = {
+      totalBytes: 0,
+      uploadBytes: 0,
       requests: 0,
-      bytesReceived: 0,
-      bytesSent: 0,
       firstSeen: Date.now(),
       lastSeen: Date.now(),
-      sessions: [],
-      byType: {},
+      classification: classifyHost(domain),
+      daily: {},
+      weekly: {},
+      monthly: {}
     };
   }
-  return trafficData[domain];
-}
 
-/**
- * Record a completed session segment for a domain.
- * @param {string} domain
- * @param {number} startMs
- * @param {number} endMs
- */
-function recordSession(domain, startMs, endMs) {
-  if (!domain || endMs <= startMs) return;
-  const entry = getOrCreateDomain(domain);
-  const duration = endMs - startMs;
-  // Ignore micro-sessions (< 1 second) from tab switches
-  if (duration < 1000) return;
-  entry.sessions.push({ start: startMs, end: endMs });
-}
+  const d = trafficData[domain];
+  d.requests++;
+  d.lastSeen = Date.now();
 
-// ─── Byte Counting via filterResponseData ────────────────────────────────────
-
-/**
- * Install a response filter to count actual downloaded bytes.
- * This is the most accurate method — handles chunked transfer encoding.
- * Only attached for main documents to avoid overhead on every sub-resource.
- */
-function installByteFilter(details) {
-  // Only filter main_frame and sub_frame for accurate page-level bytes.
-  // Sub-resources (scripts, images) are counted via content-length headers.
-  if (details.type !== 'main_frame' && details.type !== 'sub_frame') return;
-
-  try {
-    const filter = browser.webRequest.filterResponseData(details.requestId);
-    const domain = extractDomain(details.url);
-    const entry = getOrCreateDomain(domain);
-
-    filter.ondata = (event) => {
-      const bytes = event.data.byteLength || 0;
-      entry.bytesReceived += bytes;
-      entry.lastSeen = Date.now();
-      filter.write(event.data);
-    };
-
-    filter.onstop = () => {
-      filter.close();
-    };
-
-    filter.onerror = () => {
-      // Filter errors are non-fatal (e.g., request aborted)
-      try { filter.close(); } catch { /* already closed */ }
-    };
-  } catch {
-    // filterResponseData can throw for certain request types
+  if (direction === 'upload') {
+    d.uploadBytes += bytes;
+  } else {
+    d.totalBytes += bytes;
   }
-}
 
-// ─── webRequest Listeners ────────────────────────────────────────────────────
+  const today = getTodayKey();
+  const week = getWeekKey();
+  const month = getMonthKey();
 
-/**
- * onBeforeRequest: count request + install byte filter for documents.
- */
-function handleBeforeRequest(details) {
-  if (details.tabId < 0) return; // ignore non-tab requests (service workers, etc.)
+  if (!d.daily[today]) d.daily[today] = { bytes: 0, uploadBytes: 0, requests: 0 };
+  if (!d.weekly[week]) d.weekly[week] = { bytes: 0, uploadBytes: 0, requests: 0 };
+  if (!d.monthly[month]) d.monthly[month] = { bytes: 0, uploadBytes: 0, requests: 0 };
 
-  const domain = extractDomain(details.url);
-  const entry = getOrCreateDomain(domain);
+  const bucket = direction === 'upload' ? 'uploadBytes' : 'bytes';
+  d.daily[today][bucket] += bytes;
+  d.daily[today].requests++;
+  d.weekly[week][bucket] += bytes;
+  d.weekly[week].requests++;
+  d.monthly[month][bucket] += bytes;
+  d.monthly[month].requests++;
 
-  entry.requests++;
-  entry.lastSeen = Date.now();
-  entry.byType[details.type] = (entry.byType[details.type] || 0) + 1;
-
-  installByteFilter(details);
-}
-
-/**
- * onSendHeaders: estimate upload bytes from Content-Length header.
- */
-function handleSendHeaders(details) {
-  if (details.tabId < 0) return;
-
-  const contentLength = details.requestHeaders?.find(
-    h => h.name.toLowerCase() === 'content-length'
-  );
-  if (contentLength) {
-    const bytes = parseInt(contentLength.value, 10);
-    if (!isNaN(bytes) && bytes > 0) {
-      const domain = extractDomain(details.url);
-      const entry = getOrCreateDomain(domain);
-      entry.bytesSent += bytes;
-    }
+  // Update summary
+  const cls = d.classification;
+  trafficSummary[cls].requests++;
+  trafficSummary[cls].domains.add(domain);
+  if (direction === 'upload') {
+    trafficSummary[cls].uploadBytes += bytes;
+  } else {
+    trafficSummary[cls].bytes += bytes;
   }
-}
 
-/**
- * onHeadersReceived: capture Content-Length for download size estimation
- * (supplements filterResponseData for non-document types).
- */
-function handleHeadersReceived(details) {
-  if (details.tabId < 0) return;
-  // Skip main_frame/sub_frame — those use filterResponseData
-  if (details.type === 'main_frame' || details.type === 'sub_frame') return;
-
-  const contentLength = details.responseHeaders?.find(
-    h => h.name.toLowerCase() === 'content-length'
-  );
-  if (contentLength) {
-    const bytes = parseInt(contentLength.value, 10);
-    if (!isNaN(bytes) && bytes > 0) {
-      const domain = extractDomain(details.url);
-      const entry = getOrCreateDomain(domain);
-      entry.bytesReceived += bytes;
-      entry.lastSeen = Date.now();
-    }
+  // Update data plan
+  if (dataPlan && dataPlan.enabled && direction !== 'upload') {
+    dataPlan.currentUsageBytes += bytes;
   }
+
+  pendingSave = true;
 }
 
-// Register webRequest listeners
+// ============================================================
+// webRequest Listeners
+// ============================================================
+
+// Track response sizes via filterResponseData
+const activeFilters = new Map();
+
 browser.webRequest.onBeforeRequest.addListener(
-  handleBeforeRequest,
+  (details) => {
+    if (details.tabId < 0) return; // ignore non-tab requests
+    try {
+      const url = new URL(details.url);
+      const domain = url.hostname || url.origin;
+
+      // Track download bytes with filter
+      const filter = browser.webRequest.filterResponseData(details.requestId);
+      const decoder = new TextDecoder('utf-8');
+      let totalBytes = 0;
+
+      filter.ondata = (event) => {
+        const chunk = event.data;
+        // Calculate byte size
+        if (chunk instanceof ArrayBuffer) {
+          totalBytes += chunk.byteLength;
+        } else if (typeof chunk === 'string') {
+          totalBytes += new TextEncoder().encode(chunk).length;
+        }
+        filter.write(chunk);
+      };
+
+      filter.onstop = () => {
+        filter.disconnect();
+        if (totalBytes > 0) {
+          recordTraffic(domain, totalBytes, 'download');
+        }
+      };
+
+      filter.onerror = () => {
+        try { filter.disconnect(); } catch (e) { /* ignore */ }
+      };
+    } catch (e) {
+      // Some URLs can't be parsed — skip
+    }
+  },
   { urls: ['<all_urls>'] }
 );
 
-browser.webRequest.onSendHeaders.addListener(
-  handleSendHeaders,
+// Track upload bytes via Content-Length header
+browser.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    try {
+      const url = new URL(details.url);
+      const domain = url.hostname || url.origin;
+      const clHeader = details.requestHeaders?.find(
+        h => h.name.toLowerCase() === 'content-length'
+      );
+      if (clHeader) {
+        const bytes = parseInt(clHeader.value, 10);
+        if (bytes > 0) {
+          recordTraffic(domain, bytes, 'upload');
+        }
+      }
+    } catch (e) { /* ignore */ }
+  },
   { urls: ['<all_urls>'] },
   ['requestHeaders']
 );
 
-browser.webRequest.onHeadersReceived.addListener(
-  handleHeadersReceived,
-  { urls: ['<all_urls>'] },
-  ['responseHeaders']
-);
+// ============================================================
+// Data Plan Notifications
+// ============================================================
 
-// ─── Tab Tracking (Time Spent) ───────────────────────────────────────────────
+async function checkDataPlanNotifications() {
+  if (!dataPlan || !dataPlan.enabled || dataPlan.monthlyCapGB <= 0) return;
 
-/**
- * Record the current active tab session and switch to a new one.
- * @param {number|null} tabId
- */
-async function switchActiveTab(tabId) {
-  const now = Date.now();
+  const capBytes = dataPlan.monthlyCapGB * 1024 * 1024 * 1024;
+  const pct = (dataPlan.currentUsageBytes / capBytes) * 100;
 
-  // Close out the previous active session
-  if (activeTabDomain && activeTabSince) {
-    recordSession(activeTabDomain, activeTabSince, now);
-  }
-
-  if (tabId === null) {
-    activeTabId = null;
-    activeTabDomain = null;
-    activeTabSince = null;
-    return;
-  }
-
-  try {
-    const tab = await browser.tabs.get(tabId);
-    if (tab.url && !tab.url.startsWith('about:') && !tab.url.startsWith('moz-extension:')) {
-      activeTabId = tabId;
-      activeTabDomain = extractDomain(tab.url);
-      activeTabSince = now;
-    } else {
-      activeTabId = null;
-      activeTabDomain = null;
-      activeTabSince = null;
-    }
-  } catch {
-    // Tab may have been closed
-    activeTabId = null;
-    activeTabDomain = null;
-    activeTabSince = null;
-  }
-}
-
-// Track active tab changes
-browser.tabs.onActivated.addListener((activeInfo) => {
-  switchActiveTab(activeInfo.tabId);
-});
-
-// Track tab URL changes (navigation within the same tab)
-browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (tabId === activeTabId && changeInfo.url) {
-    // URL changed in active tab — close old session, start new
-    switchActiveTab(tabId);
-  }
-});
-
-// Track tab close
-browser.tabs.onRemoved.addListener((tabId) => {
-  if (tabId === activeTabId) {
-    const now = Date.now();
-    if (activeTabDomain && activeTabSince) {
-      recordSession(activeTabDomain, activeTabSince, now);
-    }
-    activeTabId = null;
-    activeTabDomain = null;
-    activeTabSince = null;
-  }
-});
-
-// Track window focus changes
-browser.windows.onFocusChanged.addListener(async (windowId) => {
-  if (browser.windows.WINDOW_ID_NONE === windowId) {
-    // All Firefox windows lost focus — pause time tracking
-    switchActiveTab(null);
-  } else {
+  if (pct >= 80 && !dataPlan.lastNotified.at80) {
     try {
-      const tabs = await browser.tabs.query({ active: true, windowId });
-      if (tabs.length > 0) switchActiveTab(tabs[0].id);
-    } catch { /* window may have closed */ }
-  }
-});
-
-// ─── Storage Persistence ─────────────────────────────────────────────────────
-
-/**
- * Save traffic data to storage.local.
- * @returns {Promise<void>}
- */
-async function saveData() {
-  try {
-    // Prune old entries before saving
-    pruneOldData();
-    await browser.storage.local.set({ [STORAGE_KEY]: trafficData });
-  } catch (err) {
-    console.error('[NetPulse] Failed to save data:', err);
-  }
-}
-
-/**
- * Load traffic data from storage.local into memory.
- * @returns {Promise<void>}
- */
-async function loadData() {
-  try {
-    const result = await browser.storage.local.get(STORAGE_KEY);
-    trafficData = result[STORAGE_KEY] || {};
-  } catch (err) {
-    console.error('[NetPulse] Failed to load data:', err);
-    trafficData = {};
-  }
-}
-
-/**
- * Remove domain entries not seen in PRUNE_AGE_MS.
- * Caps total domains to MAX_DOMAIN_ENTRIES by removing least-recently-seen.
- */
-function pruneOldData() {
-  const now = Date.now();
-  const domains = Object.keys(trafficData);
-
-  // Remove stale entries
-  for (const domain of domains) {
-    if (now - trafficData[domain].lastSeen > PRUNE_AGE_MS) {
-      delete trafficData[domain];
-    }
-  }
-
-  // Cap total entries
-  const remaining = Object.keys(trafficData);
-  if (remaining.length > MAX_DOMAIN_ENTRIES) {
-    remaining
-      .sort((a, b) => trafficData[a].lastSeen - trafficData[b].lastSeen)
-      .slice(0, remaining.length - MAX_DOMAIN_ENTRIES)
-      .forEach(domain => delete trafficData[domain]);
-  }
-}
-
-// ─── Message Handling (Popup Communication) ──────────────────────────────────
-
-browser.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  switch (message.action) {
-    case 'getTrafficData': {
-      // Close out the current active tab session for accurate time
-      if (activeTabDomain && activeTabSince) {
-        const now = Date.now();
-        recordSession(activeTabDomain, activeTabSince, now);
-        activeTabSince = now; // reset the start
-      }
-      sendResponse({ trafficData });
-      break;
-    }
-
-    case 'getSummary': {
-      const summary = computeSummary();
-      sendResponse({ summary });
-      break;
-    }
-
-    case 'resetData': {
-      trafficData = {};
-      browser.storage.local.remove(STORAGE_KEY).catch(err => {
-        console.error('[NetPulse] Failed to clear storage:', err);
+      await browser.notifications.create('data-cap-warning', {
+        type: 'basic',
+        iconUrl: 'icons/icon-96.svg',
+        title: '⚠ Data Usage Warning',
+        message: `You've used ${pct.toFixed(1)}% of your ${dataPlan.monthlyCapGB} GB monthly cap (${formatBytes(dataPlan.currentUsageBytes)} used).`,
+        priority: 2
       });
-      sendResponse({ success: true });
-      break;
-    }
-
-    case 'resetDomain': {
-      if (message.domain && trafficData[message.domain]) {
-        delete trafficData[message.domain];
-        saveData(); // persist immediately
-        sendResponse({ success: true });
-      } else {
-        sendResponse({ success: false, error: 'Domain not found' });
-      }
-      break;
-    }
-
-    default:
-      sendResponse({ error: 'Unknown action' });
+    } catch (e) { /* notifications may not be available */ }
+    dataPlan.lastNotified.at80 = true;
+    pendingSave = true;
   }
-  return true; // keep message channel open for async
+
+  if (pct >= 100 && !dataPlan.lastNotified.at100) {
+    try {
+      await browser.notifications.create('data-cap-exceeded', {
+        type: 'basic',
+        iconUrl: 'icons/icon-96.svg',
+        title: '🚨 Data Cap Exceeded!',
+        message: `You've exceeded your ${dataPlan.monthlyCapGB} GB monthly cap! Used ${formatBytes(dataPlan.currentUsageBytes)}.`,
+        priority: 2
+      });
+    } catch (e) { /* ignore */ }
+    dataPlan.lastNotified.at100 = true;
+    pendingSave = true;
+  }
+}
+
+browser.notifications.onClicked.addListener((id) => {
+  if (id === 'data-cap-warning' || id === 'data-cap-exceeded') {
+    browser.notifications.clear(id);
+  }
 });
 
-/**
- * Compute aggregate summary stats from traffic data.
- * @returns {object}
- */
-function computeSummary() {
-  let totalRequests = 0;
-  let totalBytesReceived = 0;
-  let totalBytesSent = 0;
-  let totalTimeMs = 0;
-  const domainCount = Object.keys(trafficData).length;
+// ============================================================
+// Monthly Reset
+// ============================================================
 
-  for (const domain in trafficData) {
-    const entry = trafficData[domain];
-    totalRequests += entry.requests;
-    totalBytesReceived += entry.bytesReceived;
-    totalBytesSent += entry.bytesSent;
-    totalTimeMs += entry.sessions.reduce((sum, s) => sum + (s.end - s.start), 0);
+async function resetMonthlyData() {
+  if (!dataPlan) return;
+  const currentMonthStart = getMonthStart();
+
+  if (dataPlan.monthStart < currentMonthStart) {
+    // Archive
+    const history = (await browser.storage.local.get('monthlyHistory')).monthlyHistory || [];
+    history.push({
+      month: new Date(dataPlan.monthStart).toISOString().slice(0, 7),
+      totalBytes: dataPlan.currentUsageBytes,
+      uploadBytes: dataPlan.uploadBytes || 0
+    });
+    if (history.length > 12) history.splice(0, history.length - 12);
+
+    dataPlan.currentUsageBytes = 0;
+    dataPlan.uploadBytes = 0;
+    dataPlan.monthStart = currentMonthStart;
+    dataPlan.lastNotified = { at80: false, at100: false };
+
+    await browser.storage.local.set({ dataPlan, monthlyHistory: history });
+  }
+}
+
+// ============================================================
+// Data Cleanup
+// ============================================================
+
+function cleanupOldData() {
+  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+  const cutoffStr = sevenDaysAgo.toISOString().slice(0, 10);
+
+  for (const domain of Object.keys(trafficData)) {
+    const d = trafficData[domain];
+    for (const key of Object.keys(d.daily)) {
+      if (key < cutoffStr) delete d.daily[key];
+    }
+    if (Object.keys(d.weekly).length > 4) {
+      Object.keys(d.weekly).sort().slice(0, -4).forEach(k => delete d.weekly[k]);
+    }
+    if (Object.keys(d.monthly).length > 3) {
+      Object.keys(d.monthly).sort().slice(0, -3).forEach(k => delete d.monthly[k]);
+    }
+  }
+}
+
+// ============================================================
+// Alarms
+// ============================================================
+
+async function initAlarms() {
+  for (const [, config] of Object.entries(ALARM_CONFIG)) {
+    const existing = await browser.alarms.get(config.name);
+    if (!existing) {
+      await browser.alarms.create(config.name, { periodInMinutes: config.periodInMinutes });
+    }
+  }
+}
+
+browser.alarms.onAlarm.addListener(async (alarm) => {
+  const handlers = {
+    'save-traffic': async () => { if (pendingSave) await saveTrafficData(); },
+    'check-data-plan': checkDataPlanNotifications,
+    'cleanup-old-data': () => { cleanupOldData(); },
+    'monthly-reset': resetMonthlyData
+  };
+  const handler = handlers[alarm.name];
+  if (handler) {
+    try { await handler(); } catch (e) { console.error(`Alarm error (${alarm.name}):`, e); }
+  }
+});
+
+// ============================================================
+// Message Handler (popup <-> background)
+// ============================================================
+
+browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.action === 'getTrafficData') {
+    const period = msg.period || 'all';
+    const showLocal = msg.showLocal !== false;
+
+    // Filter by period
+    const filtered = {};
+    for (const [domain, d] of Object.entries(trafficData)) {
+      let bytes = 0, uploadBytes = 0, requests = 0;
+
+      switch (period) {
+        case 'today': {
+          const b = d.daily[getTodayKey()];
+          bytes = b?.bytes || 0; uploadBytes = b?.uploadBytes || 0; requests = b?.requests || 0; break;
+        }
+        case 'week': {
+          const b = d.weekly[getWeekKey()];
+          bytes = b?.bytes || 0; uploadBytes = b?.uploadBytes || 0; requests = b?.requests || 0; break;
+        }
+        case 'month': {
+          const b = d.monthly[getMonthKey()];
+          bytes = b?.bytes || 0; uploadBytes = b?.uploadBytes || 0; requests = b?.requests || 0; break;
+        }
+        default:
+          bytes = d.totalBytes; uploadBytes = d.uploadBytes || 0; requests = d.requests;
+      }
+
+      if (bytes === 0 && uploadBytes === 0) continue;
+      if (!showLocal && d.classification === 'local') continue;
+
+      filtered[domain] = {
+        bytes, uploadBytes, requests,
+        classification: d.classification,
+        lastSeen: d.lastSeen
+      };
+    }
+
+    // Summary
+    let totalBytes = 0, totalUpload = 0, totalRequests = 0;
+    const internetBytes = { dl: 0, ul: 0 };
+    const localBytes = { dl: 0, ul: 0 };
+
+    for (const [, d] of Object.entries(filtered)) {
+      totalBytes += d.bytes;
+      totalUpload += d.uploadBytes;
+      totalRequests += d.requests;
+      if (d.classification === 'local') {
+        localBytes.dl += d.bytes; localBytes.ul += d.uploadBytes;
+      } else {
+        internetBytes.dl += d.bytes; internetBytes.ul += d.uploadBytes;
+      }
+    }
+
+    return Promise.resolve({
+      trafficData: filtered,
+      summary: {
+        totalBytes,
+        totalUpload,
+        totalRequests,
+        domainCount: Object.keys(filtered).length,
+        internet: internetBytes,
+        local: localBytes
+      },
+      dataPlan: dataPlan,
+      settings
+    });
   }
 
-  return {
-    totalRequests,
-    totalBytesReceived,
-    totalBytesSent,
-    totalTimeMs,
-    domainCount,
-  };
-}
+  if (msg.action === 'updateSettings') {
+    settings = { ...settings, ...msg.settings };
+    if (msg.settings.monthlyCapGB !== undefined) {
+      dataPlan.enabled = msg.settings.monthlyCapGB > 0;
+      dataPlan.monthlyCapGB = msg.settings.monthlyCapGB;
+    }
+    pendingSave = true;
+    saveTrafficData();
+    return Promise.resolve({ ok: true });
+  }
 
-// ─── Initialization ──────────────────────────────────────────────────────────
+  if (msg.action === 'resetStats') {
+    trafficData = {};
+    rebuildSummary();
+    dataPlan.currentUsageBytes = 0;
+    dataPlan.uploadBytes = 0;
+    dataPlan.lastNotified = { at80: false, at100: false };
+    pendingSave = true;
+    saveTrafficData();
+    return Promise.resolve({ ok: true });
+  }
 
-/**
- * Bootstrap: load persisted data, detect active tab, start periodic save.
- */
-async function init() {
-  await loadData();
+  if (msg.action === 'getSettings') {
+    return Promise.resolve({ settings, dataPlan });
+  }
+});
 
-  // Detect the currently active tab
-  try {
-    const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-    if (tabs.length > 0) switchActiveTab(tabs[0].id);
-  } catch { /* no tabs or no window */ }
+// ============================================================
+// Startup
+// ============================================================
 
-  // Periodic save
-  setInterval(saveData, SAVE_INTERVAL_MS);
-
-  console.info('[NetPulse] Background script initialized.');
-}
-
-init();
+(async function init() {
+  await loadState();
+  await initAlarms();
+  console.log('NetPulse v2 initialized');
+})();

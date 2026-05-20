@@ -1,109 +1,91 @@
-# NetPulse — Firefox Traffic Monitor
+# NetPulse — Traffic Monitor v2
 
-A Firefox Manifest V3 extension that monitors network traffic per domain in real-time. Track how much data each website transfers, how many requests it makes, and how long you spend there.
+A Firefox MV3 extension for real-time per-domain network traffic monitoring with advanced features.
 
 ## Features
 
-- **Per-domain tracking** — See exactly which sites consume the most bandwidth
-- **Accurate byte counting** — Uses `filterResponseData()` for precise download measurement (handles chunked encoding)
-- **Upload tracking** — Counts outgoing bytes via Content-Length headers
-- **Time spent** — Tracks how long each domain is the active tab
-- **Request breakdown** — Counts requests by type (document, script, XHR, image, etc.)
-- **Persistent storage** — Data survives browser restarts via `storage.local`
-- **Smart sorting** — Sort by data transferred, request count, time spent, or recency
-- **Auto-pruning** — Removes entries older than 7 days, caps at 500 domains
+### 📊 Data Plan Tracking
+- Set a monthly data cap (in GB)
+- Visual progress bar with color-coded states (green → orange → red)
+- Browser notifications at 80% and 100% usage
+- Auto-reset at the start of each month via Alarms API
+- Monthly usage history archived for 12 months
 
-## Installation
+### 🕐 Time Filtering
+- **Today** — traffic from midnight today
+- **Week** — traffic from the current ISO week
+- **Month** — traffic from the current calendar month
+- **All Time** — cumulative totals
 
-### Temporary (for development)
+Domain list and summary stats update instantly when switching periods.
 
-1. Open Firefox and navigate to `about:debugging#/runtime/this-firefox`
-2. Click **Load Temporary Add-on…**
-3. Select the `manifest.json` file from this directory
-4. The NetPulse icon appears in the toolbar — click it to see traffic stats
+### 🏠 Local vs Internet Classification
+- RFC1918 private IPs (10.x, 172.16-31.x, 192.168.x)
+- Loopback (127.x), link-local (169.254.x), CGNAT (100.64-127.x)
+- Local domain suffixes (.local, .lan, .home, .internal, .localhost)
+- IPv6 private ranges (::1, fe80::, fc/fd::)
+- Visual badge (🏠) distinguishes local domains in the list
 
-### From Source
+### 🔄 Sorting
+- **By Data** — highest bandwidth consumers first
+- **By Requests** — most active domains first
+- **By Recent** — most recently seen first
 
-1. Clone this repository
-2. Open `about:debugging#/runtime/this-firefox`
-3. Load `manifest.json` as a temporary add-on
-
-## Usage
-
-1. Browse the web normally
-2. Click the NetPulse toolbar icon to see:
-   - **Total downloaded/uploaded** bytes across all domains
-   - **Request count** and **active domain count**
-   - Per-domain breakdown with visual bar chart
-3. Use the **Sort by** dropdown to reorder by data, requests, time, or recency
-4. Click the **reset button** (circular arrow) to clear all data
+### 🌙 Dark Theme UI
+- Firefox Proton-inspired dark theme with CSS custom properties
+- Automatic light theme via `prefers-color-scheme`
+- Compact 400×600 popup with smooth transitions
+- Modern card layout with tabbed navigation
+- Settings modal for data cap and display preferences
 
 ## Architecture
 
 ```
-browser-internet-monitor/
-├── manifest.json          # MV3 manifest with webRequest + storage permissions
-├── background.js          # Core traffic monitoring logic (event-driven)
-├── popup.html             # Popup UI structure
-├── popup.css              # Dark theme with responsive layout
-├── popup.js               # Popup data fetching and rendering
-├── icons/
-│   ├── icon-48.svg        # Toolbar icon (48×48)
-│   └── icon-96.svg        # High-res icon (96×96)
-└── README.md              # This file
+manifest.json      — MV3 manifest with alarms, notifications, dns permissions
+background.js      — Traffic recording, classification, alarms, notifications
+popup.html         — Popup structure with settings modal
+popup.css          — Firefox Proton dark/light theme
+popup.js           — Popup logic: filtering, sorting, data plan display
+icons/             — SVG icons at 48px and 96px
 ```
-
-### Data Flow
-
-```
-[Network] → webRequest API → background.js → storage.local
-                                                  ↑
-                                          popup.js (reads via sendMessage)
-```
-
-### Background Script
-
-- Listens to `onBeforeRequest` for request counting and byte filter installation
-- Listens to `onSendHeaders` for upload byte estimation
-- Listens to `onHeadersReceived` for download size estimation (non-document types)
-- Tracks active tab via `tabs.onActivated` / `tabs.onUpdated` for time-spent
-- Saves to `storage.local` every 30 seconds
-- Prunes entries older than 7 days on each save
-
-### Popup
-
-- Fetches data from background via `runtime.sendMessage`
-- Renders summary cards and scrollable domain list
-- Sort preference persisted in `storage.local`
-- XSS-safe: all domain names escaped before DOM insertion
 
 ## Permissions
 
-| Permission | Why |
+| Permission | Purpose |
 |---|---|
 | `webRequest` | Monitor network requests |
-| `storage` | Persist traffic data across sessions |
-| `tabs` | Track which tab is active for time-spent |
-| `<all_urls>` | Monitor traffic on all websites |
+| `storage` | Persist traffic data and settings |
+| `tabs` | Associate requests with tabs |
+| `alarms` | Periodic save, cleanup, monthly reset |
+| `notifications` | Data cap warning alerts |
+| `dns` | Resolve hostnames for local classification |
+| `<all_urls>` | Monitor traffic on all sites |
 
-## Design Decisions
+## Installation
 
-1. **filterResponseData for documents only** — Attaching byte filters to every sub-resource would be expensive. Documents use `filterResponseData()` for accuracy; sub-resources use Content-Length headers.
+1. Open `about:debugging#/runtime/this-firefox`
+2. Click "Load Temporary Add-on"
+3. Select `manifest.json` from this directory
 
-2. **30-second save interval** — Balances data safety with storage write frequency. Data is also saved on extension unload.
+## Usage
 
-3. **7-day auto-prune** — Prevents unbounded storage growth while keeping recent history useful.
+1. Click the NetPulse icon in the toolbar
+2. Switch between time periods using the tabs
+3. Sort domains by data, requests, or recency
+4. Click ⚙ to set your monthly data cap
+5. Get notified when approaching or exceeding your cap
 
-4. **500 domain cap** — Even without age-based pruning, the total entry count is bounded.
+## Build
 
-5. **www. stripping** — `www.example.com` and `example.com` are grouped together for cleaner stats.
+No build step required — pure vanilla JS/CSS/HTML.
+For development, use `web-ext`:
 
-## Browser Compatibility
+```bash
+web-ext run          # Launch Firefox with the extension loaded
+web-ext build        # Package for distribution
+```
 
-- **Firefox 109+** (Manifest V3 support)
-- Firefox retains `webRequest` blocking in MV3 (unlike Chrome)
-- Uses `browser.*` API namespace (Firefox standard)
+## Version History
 
-## License
-
-MIT
+- **v2.0.0** — Data plan tracking, time filtering, local/internet classification, sorting, dark theme
+- **v1.0.0** — Basic per-domain traffic monitoring with webRequest API

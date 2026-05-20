@@ -1,13 +1,16 @@
 {
   "manifest_version": 3,
   "name": "NetPulse — Traffic Monitor",
-  "version": "1.0.0",
-  "description": "Real-time per-domain network traffic monitoring for Firefox. Tracks requests, bytes transferred, and time spent per site.",
+  "version": "2.0.0",
+  "description": "Real-time per-domain network traffic monitoring with data plan tracking, time filtering, and local/internet classification.",
 
   "permissions": [
     "webRequest",
     "storage",
-    "tabs"
+    "tabs",
+    "alarms",
+    "notifications",
+    "dns"
   ],
 
   "host_permissions": [
