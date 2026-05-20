@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "NetPulse — Traffic Monitor",
+  "version": "1.0.0",
+  "description": "Real-time per-domain network traffic monitoring for Firefox. Tracks requests, bytes transferred, and time spent per site.",
+
+  "permissions": [
+    "webRequest",
+    "storage",
+    "tabs"
+  ],
+
+  "host_permissions": [
+    "<all_urls>"
+  ],
+
+  "background": {
+    "scripts": ["background.js"]
+  },
+
+  "action": {
+    "default_icon": {
+      "48": "icons/icon-48.svg",
+      "96": "icons/icon-96.svg"
+    },
+    "default_title": "NetPulse Traffic Monitor",
+    "default_popup": "popup.html"
+  },
+
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "netpulse@traffic-monitor.extension",
+      "strict_min_version": "109.0"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#1a1a2e"/>
+      <stop offset="100%" style="stop-color:#16213e"/>
+    </linearGradient>
+    <linearGradient id="pulse" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" style="stop-color:#22c55e"/>
+      <stop offset="100%" style="stop-color:#4ade80"/>
+    </linearGradient>
+  </defs>
+  <!-- Background circle -->
+  <circle cx="24" cy="24" r="22" fill="url(#bg)" stroke="#2d3748" stroke-width="1.5"/>
+  <!-- Signal bars (ascending) -->
+  <rect x="12" y="30" width="4" height="8" rx="1" fill="url(#pulse)" opacity="0.6"/>
+  <rect x="18" y="24" width="4" height="14" rx="1" fill="url(#pulse)" opacity="0.75"/>
+  <rect x="24" y="18" width="4" height="20" rx="1" fill="url(#pulse)" opacity="0.9"/>
+  <rect x="30" y="12" width="4" height="26" rx="1" fill="url(#pulse)"/>
+  <!-- Pulse dot -->
+  <circle cx="37" cy="14" r="3" fill="#4ade80">
+    <animate attributeName="opacity" values="1;0.3;1" dur="2s" repeatCount="indefinite"/>
+  </circle>
+</svg>
